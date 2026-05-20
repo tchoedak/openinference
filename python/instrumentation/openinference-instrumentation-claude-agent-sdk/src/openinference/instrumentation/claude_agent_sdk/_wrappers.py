@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import threading
 from collections.abc import AsyncIterator
 from collections.abc import Mapping as MappingABC
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Tuple
@@ -526,6 +527,69 @@ class _ToolSpanTrackerBase:
         raise NotImplementedError
 
 
+# Process-global registry that maps an MCP tools/call signature to the
+# in-flight tool span(s) created from assistant-message tool_use blocks.
+#
+# This bridges a task-isolation gap: the SDK dispatches PreToolUse hook
+# callbacks and MCP tools/call requests in *separate* spawned tasks (see
+# claude_agent_sdk._internal.query.Query._spawn_control_request_handler),
+# so attaching the tool span in the hook task does not propagate to the
+# task that executes the @sdk_tool function. _HandleSdkMcpRequestWrapper
+# looks the span up here and attaches it as the active context for the
+# duration of the tool's execution, so any LLM / embedding / search spans
+# created inside the tool nest under it.
+_SIGNATURE_REGISTRY_LOCK = threading.Lock()
+_SIGNATURE_REGISTRY: dict[tuple[str, str], list[trace_api.Span]] = {}
+
+
+def _bare_tool_name(name: str) -> str:
+    """Tool names in assistant messages carry the MCP server prefix
+    (``mcp__<server>__<tool>``) but the tools/call JSONRPC message only
+    carries the bare ``<tool>`` name. Strip to the suffix so both sides
+    canonicalize to the same value."""
+    if "__" in name:
+        return name.rsplit("__", 1)[-1]
+    return name
+
+
+def _tool_signature(name: Any, args: Any) -> tuple[str, str]:
+    bare = _bare_tool_name(str(name or ""))
+    args_json = safe_json_dumps(args) if args is not None else "{}"
+    return (bare, args_json)
+
+
+def _register_pending_span(signature: tuple[str, str], span: trace_api.Span) -> None:
+    with _SIGNATURE_REGISTRY_LOCK:
+        _SIGNATURE_REGISTRY.setdefault(signature, []).append(span)
+
+
+def _drop_pending_span(span: trace_api.Span) -> None:
+    """Best-effort removal — called when a span ends (so the registry doesn't
+    leak entries for tools that never produced a matching tools/call, e.g.
+    deferred or permission-denied invocations)."""
+    with _SIGNATURE_REGISTRY_LOCK:
+        empty_keys: list[tuple[str, str]] = []
+        for key, queue in _SIGNATURE_REGISTRY.items():
+            while span in queue:
+                queue.remove(span)
+            if not queue:
+                empty_keys.append(key)
+        for key in empty_keys:
+            _SIGNATURE_REGISTRY.pop(key, None)
+
+
+def _pop_pending_span_for_call(name: Any, args: Any) -> trace_api.Span | None:
+    signature = _tool_signature(name, args)
+    with _SIGNATURE_REGISTRY_LOCK:
+        queue = _SIGNATURE_REGISTRY.get(signature)
+        if not queue:
+            return None
+        span = queue.pop(0)
+        if not queue:
+            _SIGNATURE_REGISTRY.pop(signature, None)
+        return span
+
+
 class _ToolSpanTracker(_ToolSpanTrackerBase):
     def __init__(
         self,
@@ -576,6 +640,10 @@ class _ToolSpanTracker(_ToolSpanTrackerBase):
         )
         self._in_flight[tool_use_key] = span
         self._tool_names[tool_use_key] = tool_name_str
+        # Publish to the process-global registry so the MCP-dispatch wrapper
+        # can attach this span as the active context for the tool function
+        # call that follows in a separate task.
+        _register_pending_span(_tool_signature(tool_name_str, tool_input), span)
 
     def end_tool_span(self, tool_use_id: Any, tool_response: Any) -> None:
         if tool_use_id is None:
@@ -585,6 +653,7 @@ class _ToolSpanTracker(_ToolSpanTrackerBase):
         self._tool_names.pop(tool_use_key, None)
         if span is None:
             return
+        _drop_pending_span(span)
         if tool_response is not None:
             span.set_attributes(
                 get_output_attributes(safe_json_dumps(tool_response), mime_type=JSON)
@@ -600,6 +669,7 @@ class _ToolSpanTracker(_ToolSpanTrackerBase):
         self._tool_names.pop(tool_use_key, None)
         if span is None:
             return
+        _drop_pending_span(span)
         error_msg = str(error) if error is not None else "Tool execution error"
         span.record_exception(Exception(error_msg))
         span.set_status(trace_api.Status(trace_api.StatusCode.ERROR, error_msg))
@@ -608,6 +678,7 @@ class _ToolSpanTracker(_ToolSpanTrackerBase):
     def end_all_in_flight(self) -> None:
         for span in self._in_flight.values():
             try:
+                _drop_pending_span(span)
                 span.set_status(trace_api.Status(trace_api.StatusCode.ERROR, "Abandoned"))
                 span.end()
             except Exception:
@@ -1094,3 +1165,66 @@ class _ClientReceiveResponseWrapper:
             finally:
                 span.end()
                 context_api.detach(token)
+
+
+class _HandleSdkMcpRequestWrapper:
+    """Attach the in-flight tool span as the active OTel context for the
+    duration of an MCP ``tools/call`` invocation.
+
+    The SDK dispatches each control request (hook callback, MCP message,
+    permission check) in its own spawned task, which means the tool span
+    created by the PreToolUse hook task is not the active context in the
+    task that ultimately executes the ``@sdk_tool`` function. This wrapper
+    re-establishes the parent/child relationship by looking the span up in
+    the process-global signature registry that ``_ToolSpanTracker`` populates
+    when the assistant emits the ``tool_use`` block.
+
+    Matching is by ``(bare_tool_name, json(arguments))``. Names in assistant
+    messages carry the ``mcp__<server>__`` prefix; tools/call messages carry
+    only the bare name; ``_bare_tool_name`` canonicalizes both sides.
+
+    Limitation: two parallel tool invocations with identical name + identical
+    arguments share a signature; matching falls back to FIFO. This is rare in
+    practice (same tool + same args in the same turn) and the worst case is
+    that two siblings get swapped, not a missed span.
+    """
+
+    def __init__(self, tracer: trace_api.Tracer) -> None:
+        self._tracer = tracer
+
+    async def __call__(
+        self,
+        wrapped: Callable[..., Any],
+        instance: Any,
+        args: Tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+    ) -> Any:
+        if context_api.get_value(context_api._SUPPRESS_INSTRUMENTATION_KEY):
+            return await wrapped(*args, **kwargs)
+
+        try:
+            message = args[1] if len(args) > 1 else kwargs.get("message")
+        except Exception:
+            return await wrapped(*args, **kwargs)
+
+        if not isinstance(message, MappingABC):
+            return await wrapped(*args, **kwargs)
+        if message.get("method") != "tools/call":
+            return await wrapped(*args, **kwargs)
+
+        params = message.get("params") or {}
+        if not isinstance(params, MappingABC):
+            return await wrapped(*args, **kwargs)
+
+        tool_name = params.get("name")
+        tool_args = params.get("arguments")
+        span = _pop_pending_span_for_call(tool_name, tool_args)
+        if span is None:
+            return await wrapped(*args, **kwargs)
+
+        ctx = trace_api.set_span_in_context(span)
+        token = context_api.attach(ctx)
+        try:
+            return await wrapped(*args, **kwargs)
+        finally:
+            context_api.detach(token)

@@ -15,6 +15,7 @@ from openinference.instrumentation.claude_agent_sdk._wrappers import (
     _ClientConnectWrapper,
     _ClientQueryWrapper,
     _ClientReceiveResponseWrapper,
+    _HandleSdkMcpRequestWrapper,
     _QueryWrapper,
 )
 from openinference.instrumentation.claude_agent_sdk.version import __version__
@@ -71,6 +72,24 @@ class ClaudeAgentSDKInstrumentor(BaseInstrumentor):  # type: ignore[misc]
                         _ClientReceiveResponseWrapper(tracer=self._tracer)  # type: ignore[arg-type]
                     ),
                 }
+            )
+
+        # Attach the in-flight tool span as the active OTel context for the
+        # duration of in-process MCP ``tools/call`` invocations. The SDK
+        # dispatches the @sdk_tool function in a task that is *not* descended
+        # from the PreToolUse hook task, so context attached in the hook does
+        # not propagate. Wrapping the MCP dispatch entry point is the only
+        # place we can bracket the actual tool execution.
+        try:
+            query_internal = importlib.import_module("claude_agent_sdk._internal.query")
+            if getattr(query_internal, "Query", None) is not None:
+                method_wrappers[
+                    "claude_agent_sdk._internal.query:Query._handle_sdk_mcp_request"
+                ] = _HandleSdkMcpRequestWrapper(tracer=self._tracer)  # type: ignore[arg-type]
+        except Exception as e:
+            logger.debug(
+                "Could not wrap Query._handle_sdk_mcp_request "
+                f"(MCP tool span context propagation disabled): {e}"
             )
 
         self._originals: List[Tuple[Any, Any, Any]] = []
