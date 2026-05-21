@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
 import threading
 from collections.abc import AsyncIterator
 from collections.abc import Mapping as MappingABC
@@ -540,6 +542,13 @@ class _ToolSpanTrackerBase:
 # created inside the tool nest under it.
 _SIGNATURE_REGISTRY_LOCK = threading.Lock()
 _SIGNATURE_REGISTRY: dict[tuple[str, str], list[trace_api.Span]] = {}
+# Per-signature waiter events for the race where the MCP tools/call handler
+# task is scheduled before receive_response's `async for` consumer has
+# processed the prior assistant_message and registered the span. Each entry
+# is the LIST of asyncio.Events currently waiting for that signature; setting
+# any of them wakes the waiter, which then re-checks the registry.
+_SIGNATURE_WAITERS_LOCK = threading.Lock()
+_SIGNATURE_WAITERS: dict[tuple[str, str], list["asyncio.Event"]] = {}
 
 
 def _bare_tool_name(name: str) -> str:
@@ -552,15 +561,37 @@ def _bare_tool_name(name: str) -> str:
     return name
 
 
+def _canonical_args_json(args: Any) -> str:
+    """Sort keys so the same dict produces the same string regardless of
+    which side serialized it (the assistant_message tool_use block and the
+    tools/call JSONRPC params can be re-serialized along the path)."""
+    if args is None:
+        return "{}"
+    try:
+        return json.dumps(args, sort_keys=True, default=str)
+    except Exception:
+        return safe_json_dumps(args)
+
+
 def _tool_signature(name: Any, args: Any) -> tuple[str, str]:
     bare = _bare_tool_name(str(name or ""))
-    args_json = safe_json_dumps(args) if args is not None else "{}"
-    return (bare, args_json)
+    return (bare, _canonical_args_json(args))
+
+
+def _wake_waiters(signature: tuple[str, str]) -> None:
+    with _SIGNATURE_WAITERS_LOCK:
+        events = list(_SIGNATURE_WAITERS.get(signature, ()))
+    for event in events:
+        try:
+            event.set()
+        except Exception:
+            pass
 
 
 def _register_pending_span(signature: tuple[str, str], span: trace_api.Span) -> None:
     with _SIGNATURE_REGISTRY_LOCK:
         _SIGNATURE_REGISTRY.setdefault(signature, []).append(span)
+    _wake_waiters(signature)
 
 
 def _drop_pending_span(span: trace_api.Span) -> None:
@@ -588,6 +619,51 @@ def _pop_pending_span_for_call(name: Any, args: Any) -> trace_api.Span | None:
         if not queue:
             _SIGNATURE_REGISTRY.pop(signature, None)
         return span
+
+
+async def _pop_pending_span_for_call_async(
+    name: Any,
+    args: Any,
+    timeout: float = 5.0,
+) -> trace_api.Span | None:
+    """Like ``_pop_pending_span_for_call``, but if the registry doesn't have
+    the span yet, wait briefly for it to appear.
+
+    The race we're handling: the SDK reads the assistant_message and the
+    tools/call control_request from the wire in order, but dispatches the
+    tools/call into its own asyncio task while the assistant_message goes
+    through the message_queue → receive_response consumer. The consumer is
+    where ``start_tool_span`` runs (and registers the span). The asyncio
+    scheduler may pick the tools/call handler task first, so this wrapper
+    has to wait for the registration."""
+    span = _pop_pending_span_for_call(name, args)
+    if span is not None:
+        return span
+    signature = _tool_signature(name, args)
+    event = asyncio.Event()
+    with _SIGNATURE_WAITERS_LOCK:
+        _SIGNATURE_WAITERS.setdefault(signature, []).append(event)
+    try:
+        # Re-check after registering the waiter to close the gap between the
+        # initial pop and the waiter list addition.
+        span = _pop_pending_span_for_call(name, args)
+        if span is not None:
+            return span
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+        return _pop_pending_span_for_call(name, args)
+    finally:
+        with _SIGNATURE_WAITERS_LOCK:
+            waiters = _SIGNATURE_WAITERS.get(signature)
+            if waiters is not None:
+                try:
+                    waiters.remove(event)
+                except ValueError:
+                    pass
+                if not waiters:
+                    _SIGNATURE_WAITERS.pop(signature, None)
 
 
 class _ToolSpanTracker(_ToolSpanTrackerBase):
@@ -1218,7 +1294,7 @@ class _HandleSdkMcpRequestWrapper:
 
         tool_name = params.get("name")
         tool_args = params.get("arguments")
-        span = _pop_pending_span_for_call(tool_name, tool_args)
+        span = await _pop_pending_span_for_call_async(tool_name, tool_args)
         if span is None:
             return await wrapped(*args, **kwargs)
 
